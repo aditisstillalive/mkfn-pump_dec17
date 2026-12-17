@@ -29,7 +29,13 @@ plus one spare) and holds cash otherwise:
   latency rarely moves them.
 - **Clean-up.** Leftover tokens (the curve fell, so the buy got more) or a failed sell are sold on
   the next batch, unless they are worth less than one tx fee: then they are kept (at most 2 coins)
-  for the replay's end-of-data close, which still closes the round trip.
+  for the replay's end-of-data close, which still closes the round trip (the engine's
+  `forceClose` calls `closeRoundTrip` on its write-off branch too).
+- **Safeguards.** The paired sell is sized for whichever fee schedule the buy can land on (the
+  coin's last trade's bps, or hello's fallbacks when no trade lands in the fill slot). An abandoned
+  coin is retried after 300 slots (3 tries at most). If fewer than 21 coins are counted 2 h into the
+  window, curves need only 3 quiet slots and may predate the window: forced on from 30 min with the
+  normal filter disabled, it still reaches 21 coins on dev at -0.00989 SOL.
 
 | revision | dev net PnL (SOL) | fills | note |
 |---|---|---|---|
