@@ -1,59 +1,111 @@
-// Baseline: equal weight. It buys each coin once, as soon as the size cap lets it buy a meaningful
-// amount, then holds: it never sells. The replay closes a position when its curve completes and
-// flattens whatever is left when the data ends (done). A house reference entry, shown on every
-// leaderboard and never prize-eligible.
+// Fee-floor guardrail bot for the make.fun pump.fun 6H paper sprint (agent-fun/replay/v2).
 //
-// A coin becomes a candidate on the batch that carries its CreateEvent. It is decided once, on the
-// first batch from that one on where its size cap (state.maxBuyLamports: hello.caps
-// .max_order_bps_of_real_reserve of its real SOL reserve after the batch's trades) is at least
-// MIN_BUY_LAMPORTS (0.005 SOL). A fresh curve holds no real SOL, so the decision waits for trades.
-// On that batch it buys min(STAKE_LAMPORTS (0.05 SOL), the cap) when
-//   - held coins plus coins with a buy in flight stay under hello.caps.max_open_positions,
-//   - the reply stays within hello.caps.max_orders_per_batch, and
-//   - cash, less what orders in flight will take, covers the buy plus the transaction fees;
-// otherwise it skips the coin for good. A coin whose curve completes before its cap gets there is
-// dropped. Never more than one buy per coin, so a buy never meets the per-reply size cap of another.
-// Coins are taken in the order of the batch's events. Slippage is left wide open (MAX_SLIPPAGE_BPS =
-// 10_000) so a buy is never refused for the price moving in the latency: the baseline measures buying
-// every coin it can early, whatever the price does next.
+// Research on the dev window (24 h, 128k events) found no simple signal whose forward return
+// clears the round-trip cost (2 x 1.25% curve fee, 2 x 0.000105 SOL tx fee, 2-slot latency), and
+// holding drifts strongly negative. So this bot spends as little as the guardrails allow: it opens
+// the smallest round trip that counts (a buy of >= 0.01 SOL) on enough distinct coins, sells each
+// one as soon as its tokens land, and then holds cash for the rest of the window.
 //
-// Laid out like an entrant's repository: run by the grader as `node /bot/main.ts` with this directory
-// mounted at /bot, the SDK shim vendored beside it (vendor/makefun-bot.ts is a byte-identical copy of
-// sdk/ts/makefun-bot.ts; tests/unit/baselines.test.ts keeps it so). sdk/python/example_equal_weight.py
-// is the same bot in Python and answers byte for byte alike (tests/integration/docker-python-sdk.test.ts).
+// Deterministic: no clock, no randomness; every loop walks insertion-ordered maps fed by the batch
+// stream, so both graded executions write the same action log.
 
-import { LAMPORTS_PER_SOL, runBot, type BuyInput } from './vendor/makefun-bot.ts';
+import { LAMPORTS_PER_SOL, runBot, type BotState, type Batch, type OrderInput, type Pubkey } from './vendor/makefun-bot.ts';
 
-const STAKE_LAMPORTS = LAMPORTS_PER_SOL / 20n;
-const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 200n;
-const MAX_SLIPPAGE_BPS = 10_000;
+/** Coins that must hold a counted round trip (guardrails.min_distinct_mints) plus a spare. */
+const TARGET_COINS = 21;
+/** A counted round trip needs buy fills of at least 0.01 SOL; a little over, never under. */
+const TRIP_BUY_LAMPORTS = 10_010_000n;
+/** Calm, liquid enough curves only: the 1% size cap needs >= ~1 SOL real reserve. */
+const MIN_RESERVE_LAMPORTS = (LAMPORTS_PER_SOL * 12n) / 10n;
+const MAX_RESERVE_LAMPORTS = LAMPORTS_PER_SOL * 4n;
+/** Skip a coin's launch slots, where bundled launches are dumped. */
+const MIN_AGE_SLOTS = 20;
+/** A buy is rejected (nothing paid) if the price moved against it by more than this. */
+const BUY_SLIPPAGE_BPS = 300;
+/** A sell must go through. */
+const SELL_SLIPPAGE_BPS = 10_000;
+/** Positions open at once; the harness allows 5. */
+const MAX_OPEN = 4;
 
-/** Coins created and not yet decided. */
-const candidates = new Set<string>();
+type TripState = 'buying' | 'holding' | 'selling' | 'done' | 'abandoned';
+
+/** Per-coin bookkeeping of the trip ledger. */
+interface Trip {
+  state: TripState;
+  /** client_id of the order in flight on this coin, if any. */
+  inflight: string | null;
+}
+
+const trips = new Map<Pubkey, Trip>();
+let countedCoins = 0;
+
+/** Fold the batch's fills into the trip ledger. */
+function settleFills(state: BotState, batch: Batch): void {
+  for (const f of batch.fills) {
+    const trip = trips.get(f.mint);
+    if (trip === undefined || trip.inflight !== f.client_id) continue;
+    trip.inflight = null;
+    if (f.side === 'buy') {
+      trip.state = f.status === 'filled' ? 'holding' : 'abandoned';
+    } else if (f.status === 'filled') {
+      if (!state.positions.has(f.mint)) {
+        trip.state = 'done';
+        countedCoins += 1;
+      } else {
+        trip.state = 'holding';
+      }
+    } else {
+      trip.state = 'holding';
+    }
+  }
+}
+
+/** A coin fit for a guardrail trip right now. */
+function eligible(state: BotState, mint: Pubkey): boolean {
+  if (trips.has(mint)) return false;
+  const c = state.curves.get(mint);
+  if (c === undefined || c.complete || c.created_slot === null) return false;
+  if (state.slot - c.created_slot < MIN_AGE_SLOTS) return false;
+  if (c.reserves_slot !== state.slot) return false;
+  return c.real_quote_reserves >= MIN_RESERVE_LAMPORTS && c.real_quote_reserves <= MAX_RESERVE_LAMPORTS;
+}
 
 await runBot({
   onBatch(state, batch) {
-    const { caps } = state.hello;
-    const tx = state.txFeeLamports();
-    let free = state.freeCashLamports();
-    let slots = caps.max_open_positions - state.committedPositionCount();
-    const orders: BuyInput[] = [];
-    for (const e of batch.events) {
-      if (e.event === 'CreateEvent') candidates.add(e.mint);
-      if (!candidates.has(e.mint)) continue;
-      const curve = state.curves.get(e.mint);
-      if (curve === undefined || curve.complete) {
-        candidates.delete(e.mint);
+    settleFills(state, batch);
+    const orders: OrderInput[] = [];
+    const cap = state.hello.caps.max_orders_per_batch;
+
+    // Exits first: every held trip coin is sold whole.
+    for (const [mint, trip] of trips) {
+      if (orders.length >= cap) break;
+      if (trip.state !== 'holding' || trip.inflight !== null) continue;
+      const held = state.positions.get(mint);
+      if (held === undefined) {
+        trip.state = 'done';
+        countedCoins += 1;
         continue;
       }
-      const cap = state.maxBuyLamports(e.mint);
-      if (cap < MIN_BUY_LAMPORTS) continue;
-      candidates.delete(e.mint);
-      const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
-      if (orders.length >= caps.max_orders_per_batch || slots <= 0 || free < amount + tx) continue;
-      orders.push({ side: 'buy', mint: e.mint, quote_lamports: amount, max_slippage_bps: MAX_SLIPPAGE_BPS });
-      free -= amount + tx;
-      slots -= 1;
+      const client_id = state.clientId();
+      orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: SELL_SLIPPAGE_BPS, client_id });
+      trip.state = 'selling';
+      trip.inflight = client_id;
+    }
+
+    // Entries: open trips until enough coins are counted or in progress.
+    let active = 0;
+    for (const t of trips.values()) if (t.state === 'buying' || t.state === 'holding' || t.state === 'selling') active += 1;
+    let free = state.freeCashLamports();
+    const tx = state.txFeeLamports();
+    for (const e of batch.events) {
+      if (orders.length >= cap || countedCoins + active >= TARGET_COINS || active >= MAX_OPEN) break;
+      if (e.event !== 'TradeEvent' || !eligible(state, e.mint)) continue;
+      if (state.maxBuyLamports(e.mint) < TRIP_BUY_LAMPORTS || free < TRIP_BUY_LAMPORTS + 2n * tx) continue;
+      const client_id = state.clientId();
+      orders.push({ side: 'buy', mint: e.mint, quote_lamports: TRIP_BUY_LAMPORTS, max_slippage_bps: BUY_SLIPPAGE_BPS, client_id });
+      trips.set(e.mint, { state: 'buying', inflight: client_id });
+      free -= TRIP_BUY_LAMPORTS + tx;
+      active += 1;
     }
     return orders;
   },
