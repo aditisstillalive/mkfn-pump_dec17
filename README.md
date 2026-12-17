@@ -25,10 +25,19 @@ plus one spare) and holds cash otherwise:
   buy with `max_slippage_bps: 0` and, right behind it, a sell of exactly the tokens the
   decision-time reserves give. If the curve did not move during the latency, the trip opens and
   closes in one slot and costs fees only. If it rose, both orders are rejected at no cost.
-- **Quiet curves.** Only curves with 1.2-10 SOL of real reserve and no trade for 8 slots, so the
+- **Quiet curves.** Only curves with 1.2-10 SOL of real reserve and no trade for 30 slots, so the
   latency rarely moves them.
 - **Clean-up.** Leftover tokens (the curve fell, so the buy got more) or a failed sell are sold on
-  the next batch.
+  the next batch, unless they are worth less than one tx fee: then they are kept (at most 2 coins)
+  for the replay's end-of-data close, which still closes the round trip.
 
-Dev window: net -0.00998 SOL (curve fees 0.00519 + tx fees 0.00483), 21 coins, drawdown 0.0010,
-both executions byte-identical.
+| revision | dev net PnL (SOL) | fills | note |
+|---|---|---|---|
+| pass 1: buy, then sell when tokens land | -0.01243 | 42 | ~0.003 SOL of holding drift |
+| pass 2: paired buy+sell, 8-slot quiet | -0.00998 | 46 | drift gone, 4 clean-up sells |
+| pass 3: 30-slot quiet, dust kept | -0.00970 | 42 | at the fee floor: 21 x (2.5% of 0.01 SOL + 2 tx fees) |
+
+Every revision meets the guardrails (21 coins, drawdown < 0.1%) with both executions
+byte-identical; on 20 rebuilt copies of the window (`grade-local --stress`) it lands at -0.01 SOL
+in every copy. The entry cannot beat holding cash: it is the cheapest way to qualify, built to
+stay at the fee floor on any 6-hour window rather than to bet on one.
